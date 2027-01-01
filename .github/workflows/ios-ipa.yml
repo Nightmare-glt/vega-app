@@ -1,0 +1,150 @@
+name: Build Unsigned iOS IPA (vega-app)
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_manager:
+        description: "Package manager to use (auto, npm, yarn)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - npm
+          - yarn
+      scheme:
+        description: "Xcode scheme name (default: vegaapp)"
+        required: false
+        default: "vegaapp"
+        type: string
+  push:
+    branches:
+      - main
+    paths:
+      - "package.json"
+      - "package-lock.json"
+      - "yarn.lock"
+      - "app.json"
+      - "app.config.*"
+      - "ios/**"
+      - ".github/workflows/ios-ipa.yml"
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect package manager
+        id: pm
+        shell: bash
+        run: |
+          PM="${{ github.event.inputs.package_manager || 'auto' }}"
+          if [ "$PM" = "auto" ]; then
+            if [ -f "yarn.lock" ]; then
+              PM="yarn"
+            else
+              PM="npm"
+            fi
+          fi
+          echo "name=$PM" >> "$GITHUB_OUTPUT"
+          echo "Detected package manager: $PM"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: ${{ steps.pm.outputs.name }}
+
+      - name: Setup Ruby (for CocoaPods)
+        uses: ruby/setup-ruby@v1
+        with:
+          bundler-cache: false
+
+      - name: Install JS dependencies
+        shell: bash
+        run: |
+          if [ "${{ steps.pm.outputs.name }}" = "yarn" ]; then
+            yarn install --frozen-lockfile
+          else
+            npm ci
+          fi
+
+      - name: Expo Prebuild (iOS)
+        shell: bash
+        env:
+          EXPO_NO_TELEMETRY: "1"
+        run: npx expo prebuild --platform ios --no-install
+
+      - name: Install CocoaPods dependencies
+        working-directory: ios
+        shell: bash
+        run: |
+          pod repo update || true
+          pod install --repo-update
+
+      - name: Detect Xcode Workspace & Scheme
+        id: xc
+        shell: bash
+        run: |
+          WORKSPACE=$(find ios -maxdepth 1 -name "*.xcworkspace" | head -n 1)
+          if [ -z "$WORKSPACE" ]; then
+            echo "No .xcworkspace found in ios/"
+            exit 1
+          fi
+          SCHEME_INPUT="${{ github.event.inputs.scheme }}"
+          if [ -n "$SCHEME_INPUT" ]; then
+            SCHEME="$SCHEME_INPUT"
+          else
+            SCHEME=$(xcodebuild -list -workspace "$WORKSPACE" -json | node -e '
+              const data = JSON.parse(require("fs").readFileSync(0, "utf8"));
+              const schemes = (data.workspace && data.workspace.schemes) || [];
+              console.log(schemes[0] || "vegaapp");
+            ')
+          fi
+          echo "workspace=$WORKSPACE" >> "$GITHUB_OUTPUT"
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+          echo "Using workspace: $WORKSPACE | scheme: $SCHEME"
+
+      - name: Archive (Unsigned)
+        shell: bash
+        run: |
+          mkdir -p build/ios
+          xcodebuild archive \
+            -workspace "${{ steps.xc.outputs.workspace }}" \
+            -scheme "${{ steps.xc.outputs.scheme }}" \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "build/ios/vega-app.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package Unsigned IPA
+        shell: bash
+        run: |
+          APP_PATH=$(find "build/ios/vega-app.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Failed to locate built .app inside xcarchive"
+            exit 1
+          fi
+          mkdir -p build/ios/Payload build/ios/ipa
+          cp -R "$APP_PATH" "build/ios/Payload/"
+          (cd build/ios && zip -qry "ipa/vega-app-unsigned.ipa" Payload)
+          ls -lh build/ios/ipa/vega-app-unsigned.ipa
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vega-app-ios-unsigned-ipa
+          path: build/ios/ipa/vega-app-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
